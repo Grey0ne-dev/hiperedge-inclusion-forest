@@ -49,6 +49,7 @@ typedef struct VertexIndexEntry {
     int                      nnodes;
     int                      nodes_cap;
     struct VertexIndexEntry *next;
+    Node                    *minimal_superset;
 } VertexIndexEntry;
 
 typedef struct {
@@ -314,6 +315,25 @@ void forest_insert_batch(Forest *f, Hyperedge *edges, int nedges);
  * @return       New forest (caller must forest_free)
  */
 Forest *forest_build_bulk(Hyperedge *edges, int nedges);
+
+typedef struct {
+    const int *lines;  /* IDs must distinguish lines across source files. */
+    int nlines;
+} CoverageSet;
+
+/**
+ * Build one node per distinct, nonempty coverage set, weighted by its
+ * number of unique lines. Each parent is a smallest strict superset.
+ * Inputs may be unsorted and contain repeated lines. They remain caller-owned.
+ *
+ * If supplied, nodes_by_test has ntests caller-owned slots, one per input
+ * test (so names/IDs stay with the caller). Equal sets map to the same node.
+ * Empty sets map to NULL. Node pointers are borrowed until removed or freed.
+ * A negative count or missing nonempty input returns NULL without touching
+ * nodes_by_test. Zero tests returns an empty forest. Release with forest_free.
+ */
+Forest *forest_build_coverage(const CoverageSet *tests, int ntests,
+                              Node **nodes_by_test);
 
 /* ========== SERIALIZATION ========== */
 

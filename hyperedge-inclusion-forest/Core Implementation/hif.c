@@ -78,17 +78,22 @@ static int can_parent(const Hyperedge *parent, const Hyperedge *child)
 
 /* ========== NODE HELPERS ========== */
 
-static Node *node_create(const int *verts, int nverts, double weight)
+static Node *node_take_vertices(int *verts, int nverts, double weight)
 {
     Node *nd = malloc(sizeof(Node));
     if (!nd) { perror("malloc"); exit(1); }
-    nd->he.verts    = copy_int_array(verts, nverts);
+    nd->he.verts    = verts;
     nd->he.nverts   = nverts;
     nd->he.weight   = weight;
     nd->children    = NULL;
     nd->nchildren   = 0;
     nd->children_cap = 0;
     return nd;
+}
+
+static Node *node_create(const int *verts, int nverts, double weight)
+{
+    return node_take_vertices(copy_int_array(verts, nverts), nverts, weight);
 }
 
 static void node_free(Node *nd)
@@ -267,6 +272,13 @@ static VertexIndexEntry *forest_vertex_entry(Forest *f, int vertex, int create)
     return entry;
 }
 
+static int better_minimal_superset(const Node *candidate, const Node *best)
+{
+    return !best || candidate->he.nverts < best->he.nverts ||
+           (candidate->he.nverts == best->he.nverts &&
+            candidate->he.weight > best->he.weight);
+}
+
 static void vertex_entry_add_node(VertexIndexEntry *entry, Node *node)
 {
     if (entry->nnodes >= entry->nodes_cap) {
@@ -277,9 +289,11 @@ static void vertex_entry_add_node(VertexIndexEntry *entry, Node *node)
         entry->nodes_cap = newcap;
     }
     entry->nodes[entry->nnodes++] = node;
+    if (better_minimal_superset(node, entry->minimal_superset))
+        entry->minimal_superset = node;
 }
 
-static void forest_index_node(Forest *f, Node *node)
+static void forest_record_node(Forest *f, Node *node)
 {
     if (f->nnodes >= f->nodes_cap) {
         int newcap = f->nodes_cap ? f->nodes_cap * 2 : 64;
@@ -290,11 +304,20 @@ static void forest_index_node(Forest *f, Node *node)
     }
     f->nodes[f->nnodes++] = node;
     f->weight_order_dirty = 1;
+}
 
+static void forest_index_vertices(Forest *f, Node *node)
+{
     for (int i = 0; i < node->he.nverts; ++i) {
         VertexIndexEntry *entry = forest_vertex_entry(f, node->he.verts[i], 1);
         vertex_entry_add_node(entry, node);
     }
+}
+
+static void forest_index_node(Forest *f, Node *node)
+{
+    forest_record_node(f, node);
+    forest_index_vertices(f, node);
 }
 
 static void forest_index_subtree(Forest *f, Node *node)
@@ -471,7 +494,10 @@ static int *normalize_vertices(const int *in, int n_in, int *n_out)
     int w = 1;
     for (int i = 1; i < n_in; ++i)
         if (a[i] != a[w-1]) a[w++] = a[i];
-    a      = realloc(a, sizeof(int) * w);
+    if (w < n_in) {
+        int *smaller = realloc(a, sizeof(int) * (size_t)w);
+        if (smaller) a = smaller;
+    }
     *n_out = w;
     return a;
 }
@@ -485,6 +511,17 @@ static int normalize_query(const int *query, int nquery, int **norm, int *nnorm)
     if (nquery == 0) return 1;
     *norm = normalize_vertices(query, nquery, nnorm);
     return 1;
+}
+
+static VertexIndexEntry *shortest_posting(Forest *f, const int *query, int nquery)
+{
+    VertexIndexEntry *shortest = NULL;
+    for (int i = 0; i < nquery; ++i) {
+        VertexIndexEntry *entry = forest_vertex_entry(f, query[i], 0);
+        if (!entry) return NULL;
+        if (!shortest || entry->nnodes < shortest->nnodes) shortest = entry;
+    }
+    return shortest;
 }
 
 static Node **find_superset_candidates(Forest *f, const int *query, int nquery,
@@ -504,15 +541,17 @@ static Node **find_superset_candidates(Forest *f, const int *query, int nquery,
         return result;
     }
 
-    VertexIndexEntry *shortest = NULL;
-    for (int i = 0; i < nquery; ++i) {
-        VertexIndexEntry *entry = forest_vertex_entry(f, query[i], 0);
-        if (!entry) {
-            *result_count = 0;
-            return NULL;
-        }
-        if (!shortest || entry->nnodes < shortest->nnodes)
-            shortest = entry;
+    VertexIndexEntry *shortest = shortest_posting(f, query, nquery);
+    if (!shortest) {
+        *result_count = 0;
+        return NULL;
+    }
+    if (nquery == 1) {
+        result = malloc(sizeof(*result) * (size_t)shortest->nnodes);
+        if (!result) { perror("malloc"); exit(1); }
+        memcpy(result, shortest->nodes, sizeof(*result) * (size_t)shortest->nnodes);
+        *result_count = shortest->nnodes;
+        return result;
     }
 
     for (int i = 0; i < shortest->nnodes; ++i) {
@@ -617,6 +656,10 @@ int find_by_weight_threshold(Forest *f, double threshold)
 Node *find_minimal_superset(Forest *f, const int *query, int nquery)
 {
     if (!f) return NULL;
+    if (nquery == 1 && query) {
+        VertexIndexEntry *entry = forest_vertex_entry(f, query[0], 0);
+        return entry ? entry->minimal_superset : NULL;
+    }
     int n_norm;
     int *norm;
     if (!normalize_query(query, nquery, &norm, &n_norm)) return NULL;
@@ -626,9 +669,7 @@ Node *find_minimal_superset(Forest *f, const int *query, int nquery)
     Node *best = NULL;
     for (int i = 0; i < count; ++i) {
         Node *c = candidates[i];
-        if (!best || c->he.nverts < best->he.nverts ||
-            (c->he.nverts == best->he.nverts &&
-             c->he.weight > best->he.weight)) {
+        if (better_minimal_superset(c, best)) {
             best = c;
         }
     }
@@ -823,6 +864,10 @@ Node **find_all_supersets(Forest *f, const int *query, int nquery,
 {
     if (result_count) *result_count = 0;
     if (!f) return NULL;
+    if (nquery == 1 && query) {
+        int count;
+        return find_superset_candidates(f, query, 1, result_count ? result_count : &count);
+    }
     int n_norm;
     int *norm;
     if (!normalize_query(query, nquery, &norm, &n_norm)) return NULL;
@@ -892,17 +937,7 @@ Node **find_by_weight_range(Forest *f, double min_weight, double max_weight,
 Node **find_containing_vertices(Forest *f, const int *vertices, int nvertices,
                                 int *result_count)
 {
-    if (result_count) *result_count = 0;
-    if (!f) return NULL;
-    int n_norm;
-    int *norm;
-    if (!normalize_query(vertices, nvertices, &norm, &n_norm)) return NULL;
-
-    int count;
-    Node **result = find_superset_candidates(f, norm, n_norm, &count);
-    free(norm);
-    if (result_count) *result_count = count;
-    return result;
+    return find_all_supersets(f, vertices, nvertices, result_count);
 }
 
 /* ---- similarity search ---- */
@@ -1179,6 +1214,79 @@ Forest *forest_build_bulk(Hyperedge *edges, int nedges)
     Forest *f = forest_create();
     if (!f) return NULL;
     forest_insert_batch(f, edges, nedges);
+    return f;
+}
+
+typedef struct {
+    int *lines;
+    int nlines;
+    int test_index;
+} CoverageRow;
+
+/* Sort larger sets first and keep identical normalized rows adjacent. */
+static int compare_coverage_rows(const void *a, const void *b)
+{
+    const CoverageRow *left = a, *right = b;
+    if (left->nlines != right->nlines) return right->nlines - left->nlines;
+    return memcmp(left->lines, right->lines, (size_t)left->nlines * sizeof(int));
+}
+
+/* Postings contain only strictly larger sets, in descending size order. */
+static Node *coverage_parent(Forest *f, const CoverageRow *row)
+{
+    VertexIndexEntry *entry = shortest_posting(f, row->lines, row->nlines);
+    if (!entry) return NULL;
+    for (int i = entry->nnodes; i > 0; --i) {
+        Node *parent = entry->nodes[i - 1];
+        if (is_subset(row->lines, row->nlines, parent->he.verts, parent->he.nverts))
+            return parent;
+    }
+    return NULL;
+}
+
+Forest *forest_build_coverage(const CoverageSet *tests, int ntests,
+                              Node **nodes_by_test)
+{
+    if (ntests < 0 || (ntests && !tests)) return NULL;
+    for (int i = 0; i < ntests; ++i)
+        if (tests[i].nlines < 0 || (tests[i].nlines && !tests[i].lines)) return NULL;
+
+    Forest *f = forest_create();
+    if (!ntests) return f;
+    CoverageRow *rows = calloc((size_t)ntests, sizeof(*rows));
+    if (!rows) { perror("calloc"); exit(1); }
+    int count = 0;
+    for (int i = 0; i < ntests; ++i) {
+        if (nodes_by_test) nodes_by_test[i] = NULL;
+        if (!tests[i].nlines) continue;
+        CoverageRow *row = &rows[count++];
+        row->test_index = i;
+        row->lines = normalize_vertices(tests[i].lines, tests[i].nlines, &row->nlines);
+    }
+    qsort(rows, (size_t)count, sizeof(*rows), compare_coverage_rows);
+
+    for (int i = 0; i < count;) {
+        int size = rows[i].nlines;
+        int first = f->nnodes;
+        while (i < count && rows[i].nlines == size) {
+            CoverageRow *row = &rows[i];
+            Node *parent = coverage_parent(f, row);
+            Node *node = node_take_vertices(row->lines, size, size);
+            if (parent) node_add_child(parent, node);
+            else forest_add_root(f, node);
+            if (nodes_by_test) nodes_by_test[row->test_index] = node;
+            ++i;
+            while (i < count && compare_coverage_rows(row, &rows[i]) == 0) {
+                if (nodes_by_test) nodes_by_test[rows[i].test_index] = node;
+                free(rows[i].lines);
+                ++i;
+            }
+            forest_record_node(f, node);
+        }
+        /* All nodes of this size are now placed. */
+        for (int j = first; j < f->nnodes; ++j) forest_index_vertices(f, f->nodes[j]);
+    }
+    free(rows);
     return f;
 }
 

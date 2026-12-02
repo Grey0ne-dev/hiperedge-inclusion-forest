@@ -435,6 +435,74 @@ void test_top_k_performance() {
     TEST_PASSED("top_k_performance");
 }
 
+/* Every nonempty subset of five lines, in arbitrary order. A smallest
+ * strict parent must add exactly one line. Input slot 31 repeats slot 0. */
+void test_coverage_import(void) {
+    enum { FULL = 31, TESTS = 33 };
+    int lines[TESTS][6], masks[TESTS];
+    CoverageSet tests[TESTS];
+    Node *by_test[TESTS];
+    for (int i = 0; i < TESTS; ++i) {
+        int mask = i == 32 ? 0 : 1 + ((i * 17) % FULL);
+        int size = 0;
+        masks[i] = mask;
+        for (int bit = 4; bit >= 0; --bit)
+            if (mask & (1 << bit)) lines[i][size++] = bit;
+        if (size) lines[i][size++] = lines[i][0];
+        tests[i] = (CoverageSet){lines[i], size};
+    }
+    Forest *f = forest_build_coverage(tests, TESTS, by_test);
+    assert(f && f->nnodes == FULL && f->nroots == 1 && verify_forest(f));
+    assert(by_test[0] == by_test[31] && by_test[32] == NULL);
+    for (int i = 0; i < FULL; ++i) {
+        Node *node = by_test[i];
+        assert(node->he.weight == tests[i].nlines - 1);
+        int actual = 0;
+        for (int j = 0; j < node->he.nverts; ++j) actual |= 1 << node->he.verts[j];
+        assert(actual == masks[i]);
+        for (int j = 0; j < node->nchildren; ++j)
+            assert(node->children[j]->he.nverts == node->he.nverts - 1);
+    }
+    for (int bit = 0; bit < 5; ++bit) {
+        int count;
+        Node **hits = find_containing_vertices(f, &bit, 1, &count);
+        assert(count == 16);
+        for (int i = 0; i < FULL; ++i) {
+            int seen = 0;
+            for (int j = 0; j < count; ++j) seen += hits[j] == by_test[i];
+            assert(seen == !!(masks[i] & (1 << bit)));
+        }
+        free(hits);
+        assert(find_minimal_superset(f, &bit, 1)->he.nverts == 1);
+    }
+    forest_free(f);
+    CoverageSet invalid[] = {{NULL, 0}, {NULL, 1}};
+    Node sentinel;
+    by_test[0] = &sentinel;
+    assert(!forest_build_coverage(invalid, 2, by_test) && by_test[0] == &sentinel);
+    f = forest_build_coverage(NULL, 0, NULL);
+    assert(f && !f->nnodes);
+    forest_free(f);
+    TEST_PASSED("coverage_import");
+}
+
+void test_single_line_index(void) {
+    Forest *f = forest_create();
+    int a[] = {4, 5}, b[] = {4, 6}, line = 4, missing = -1;
+    insert_hyperedge(f, a, 2, 2.0);
+    insert_hyperedge(f, b, 2, 7.0);
+    assert(find_minimal_superset(f, &line, 1)->he.weight == 7.0);
+    insert_hyperedge(f, &line, 1, 1.0);
+    assert(find_minimal_superset(f, &line, 1)->he.weight == 1.0);
+    forest_prune_by_weight(f, 5.0);
+    assert(find_minimal_superset(f, &line, 1)->he.weight == 7.0);
+    int count = -1;
+    assert(!find_minimal_superset(f, &missing, 1));
+    assert(!find_all_supersets(f, &missing, 1, &count) && count == 0);
+    forest_free(f);
+    TEST_PASSED("single_line_index");
+}
+
 // ========== MAIN ==========
 
 int main(void) {
@@ -458,6 +526,8 @@ int main(void) {
     // Batch Operations
     test_batch_insert();
     test_bulk_build();
+    test_coverage_import();
+    test_single_line_index();
     
     // Serialization
     test_serialization();
@@ -472,13 +542,13 @@ int main(void) {
     test_top_k_performance();
     
     printf("\n╔══════════════════════════════════════════════════════╗\n");
-    printf("║            ALL 17 TESTS PASSED ✓✓✓                  ║\n");
+    printf("║            ALL 19 TESTS PASSED ✓✓✓                  ║\n");
     printf("╚══════════════════════════════════════════════════════╝\n\n");
     
     printf("Summary of tested features:\n");
     printf("✓ Advanced query operations (5 tests)\n");
     printf("✓ Optimization & maintenance (4 tests)\n");
-    printf("✓ Batch operations (2 tests)\n");
+    printf("✓ Batch operations and coverage imports (4 tests)\n");
     printf("✓ Serialization (1 test)\n");
     printf("✓ Traversal & iteration (4 tests)\n");
     printf("✓ Top-K performance (1 test)\n\n");

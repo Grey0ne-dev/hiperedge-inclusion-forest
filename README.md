@@ -321,6 +321,34 @@ Small goblins find their place later.
 
 ---
 
+## Importing test coverage
+
+Use `forest_build_coverage` when all test results are available together.
+Give each distinct (file, line) pair its own integer ID. A node's weight is
+the number of distinct lines in its set. Tests with identical coverage share
+a node, and the output array maps each input test to its node.
+
+```c
+const int smoke[] = {10, 11};
+const int integration[] = {10, 11, 12};
+const CoverageSet tests[] = {{smoke, 2}, {integration, 3}, {smoke, 2}};
+const char *names[] = {"smoke", "integration", "smoke_alt"};
+Node *by_test[3];
+Forest *f = forest_build_coverage(tests, 3, by_test);
+
+int line = 11;
+Node *smallest = find_minimal_superset(f, &line, 1);
+if (smallest) {
+    for (int i = 0; i < 3; ++i)
+        if (by_test[i] == smallest) puts(names[i]);  /* smoke and smoke_alt */
+}
+forest_free(f);
+```
+
+A single-line query for all matching nodes uses `find_containing_vertices`.
+The caller frees its result array. Test names and the per-test mapping belong
+to the caller. An empty coverage set maps to `NULL`.
+
 ## Queries
 
 ### Top-k heaviest nodes
